@@ -560,6 +560,27 @@ bridge_up() {
 	ip -4 addr show "br-${IFACE}" 2>/dev/null | grep -q "${GW}/"
 }
 
+wifi_is_mtwifi() {
+	# ImmortalWrt MediaTek 专有驱动：type=mtwifi，或已有 ra*/rax* 网卡。
+	case "$(uci -q get "wireless.${RADIO}.type")" in
+		mtwifi|mtk) return 0 ;;
+	esac
+	[ -d /sys/class/net/ra0 ] || [ -d /sys/class/net/rax0 ] || [ -d /sys/class/net/rai0 ]
+}
+
+wifi_apply() {
+	# mac80211 用 reload 通常够；mtwifi 的 reload 常留下「设备未激活」，手机搜不到，需 down/up。
+	uci commit wireless
+	if wifi_is_mtwifi; then
+		wifi down >/dev/null 2>&1 || true
+		sleep 2
+		wifi up >/dev/null 2>&1 || wifi >/dev/null 2>&1 || true
+		sleep 2
+	else
+		wifi reload >/dev/null 2>&1 || wifi up >/dev/null 2>&1 || wifi >/dev/null 2>&1 || true
+	fi
+}
+
 ssid_up() {
 	# mac80211 的 wifi status 常有 JSON；mtwifi 可能没有，改查 iwinfo ESSID。
 	if wifi status 2>/dev/null | grep -F "\"ssid\": \"${SSID}\"" >/dev/null 2>&1; then
@@ -569,8 +590,11 @@ ssid_up() {
 }
 
 wait_ssid() {
+	# mtwifi 全射频重启更慢，多等一会儿。
+	limit=12
+	wifi_is_mtwifi && limit=25
 	n=0
-	while [ "$n" -lt 12 ]; do
+	while [ "$n" -lt "$limit" ]; do
 		ssid_up && return 0
 		n=$((n + 1))
 		sleep 1
@@ -591,13 +615,21 @@ set_width() {
 			*) [ -n "$OLD_CHANNEL" ] && uci set "wireless.${RADIO}.channel=${OLD_CHANNEL}" ;;
 		esac
 	fi
-	uci commit wireless
-	wifi reload
+	wifi_apply
 }
 
 apply_htmode() {
 	OLD_CHANNEL=$(uci -q get "wireless.${RADIO}.channel")
 	cur=$(uci -q get "wireless.${RADIO}.htmode")
+	# mtwifi 反复 down/up 成本高：优先保持当前宽度，能起来就不再试更高档。
+	if wifi_is_mtwifi; then
+		[ -n "$cur" ] && HTMODE=$cur
+		wifi_apply
+		if wait_ssid; then
+			return 0
+		fi
+		echo "mtwifi 首次拉起失败，尝试按候选宽度重启射频"
+	fi
 	if ssid_up; then
 		for mode in $HT_TRY; do
 			if [ "$mode" = "$cur" ]; then
@@ -628,8 +660,7 @@ apply_htmode() {
 	done
 	[ -n "$OLD_HTMODE" ] && uci set "wireless.${RADIO}.htmode=${OLD_HTMODE}"
 	[ -n "$OLD_CHANNEL" ] && uci set "wireless.${RADIO}.channel=${OLD_CHANNEL}"
-	uci commit wireless
-	wifi reload
+	wifi_apply
 	return 1
 }
 
@@ -677,8 +708,16 @@ apply_and_refresh() {
 	wait_passwall_ready || fail "PassWall ACL/DNS 未就绪。请查看 /tmp/log/passwall.log"
 
 	uci set "wireless.${WIFINET}.disabled=0"
+	# 确保射频本身未被禁用（LuCI「设备未激活」常见于 radio.disabled=1 或 mtwifi 未 up）。
+	uci set "wireless.${RADIO}.disabled=0"
 	uci commit wireless
 	apply_htmode || fail "配置已写入，但 ${SSID} 没有起来。请查看 logread"
+	# mtwifi：htmode 尝试后若仍搜不到，再强制整网卡 down/up 一次。
+	if ! ssid_up && wifi_is_mtwifi; then
+		echo "SSID 仍未广播，对 mtwifi 再执行一次 wifi down/up..."
+		wifi_apply
+		wait_ssid || true
+	fi
 	/sbin/reload_config
 	rm -f /tmp/luci-indexcache
 	rm -rf /tmp/luci-modulecache
